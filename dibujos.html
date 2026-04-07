@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>G-Code Studio Pro (Fix Bluetooth)</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js"></script>
+    <style>
+        :root { --p: #2563eb; --s: #10b981; --d: #ef4444; --bg: #f1f5f9; }
+        body { font-family: 'Segoe UI', sans-serif; margin: 0; display: flex; height: 100vh; background: var(--bg); overflow: hidden; }
+        
+        .main-panel { flex: 1; display: flex; flex-direction: column; padding: 15px; border-right: 1px solid #cbd5e1; }
+        #canvas-container { flex: 1; background: white; border: 2px solid #334155; position: relative; border-radius: 12px; overflow: hidden; box-shadow: inset 0 2px 4px rgba(0,0,0,0.1); }
+        canvas { width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+
+        .side-panel { width: 380px; display: flex; flex-direction: column; background: white; padding: 20px; gap: 12px; box-shadow: -2px 0 10px rgba(0,0,0,0.05); }
+        textarea { flex: 1; font-family: 'Consolas', monospace; font-size: 11px; background: #0f172a; color: #38bdf8; padding: 12px; border-radius: 8px; border: none; line-height: 1.4; }
+        
+        .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        button { padding: 12px; border: none; border-radius: 8px; color: white; cursor: pointer; font-weight: bold; transition: opacity 0.2s; }
+        button:active { opacity: 0.7; }
+        .btn-p { background: var(--p); } .btn-s { background: var(--s); } .btn-d { background: var(--d); }
+        
+        input[type="file"] { display: none; }
+        .file-label { background: #475569; color: white; padding: 12px; border-radius: 8px; text-align: center; cursor: pointer; font-weight: bold; }
+        #status { font-size: 13px; font-weight: 600; padding: 8px; border-radius: 5px; background: #f8fafc; text-align: center; border: 1px solid #e2e8f0; }
+    </style>
+</head>
+<body>
+
+<div class="main-panel">
+    <div id="canvas-container"><canvas id="c"></canvas></div>
+    <div style="margin-top: 15px; display: flex; gap: 10px; align-items: center;">
+        <label for="file-input" class="file-label">?? Cargar Foto/PDF</label>
+        <input type="file" id="file-input" accept="image/*,application/pdf">
+        <button class="btn-d" onclick="clearAll()">??? Borrar Lienzo</button>
+        <div style="font-size: 11px; color: #64748b;">*El origen (0,0) es abajo-izquierda</div>
+    </div>
+</div>
+
+<div class="side-panel">
+    <h2 style="margin: 0; font-size: 18px; color: #1e293b;">Panel de Control</h2>
+    <div id="status">?? Desconectado</div>
+    
+    <textarea id="gcode-display" placeholder="Aquí aparecerá el código G..."></textarea>
+    
+    <div class="controls">
+        <button class="btn-p" onclick="generateGCode()">?? Generar G-Code</button>
+        <button class="btn-p" style="background:#6366f1" onclick="connectBT()">?? Conectar BT</button>
+        <button class="btn-s" style="grid-column: span 2; height: 50px; font-size: 16px;" onclick="sendGCode()">?? ENVIAR A MÁQUINA</button>
+    </div>
+</div>
+
+<script>
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const gcodeBox = document.getElementById('gcode-display');
+    const statusDiv = document.getElementById('status');
+    let points = [];
+    let drawing = false;
+
+    // Configuración de Canvas
+    function init() {
+        canvas.width = canvas.offsetWidth;
+        canvas.height = canvas.offsetHeight;
+        ctx.lineCap = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = '#1e293b';
+    }
+    window.onload = init;
+
+    // --- DIBUJO ---
+    canvas.onmousedown = (e) => { drawing = true; addP(e); ctx.beginPath(); };
+    window.onmouseup = () => { drawing = false; points.push(null); };
+    canvas.onmousemove = (e) => { if(!drawing) return; addP(e); drawLine(e); };
+
+    function addP(e) {
+        const r = canvas.getBoundingClientRect();
+        points.push({ x: e.clientX - r.left, y: e.clientY - r.top });
+    }
+
+    function drawLine(e) {
+        const r = canvas.getBoundingClientRect();
+        ctx.lineTo(e.clientX - r.left, e.clientY - r.top);
+        ctx.stroke();
+    }
+
+    // --- CARGA DE ARCHIVOS ---
+    document.getElementById('file-input').onchange = async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        clearAll();
+
+        if (file.type === "application/pdf") {
+            const reader = new FileReader();
+            reader.onload = async function() {
+                const pdf = await pdfjsLib.getDocument(new Uint8Array(this.result)).promise;
+                const page = await pdf.getPage(1);
+                const viewport = page.getViewport({ scale: 1 });
+                const scale = Math.min(canvas.width / viewport.width, canvas.height / viewport.height);
+                await page.render({ canvasContext: ctx, viewport: page.getViewport({ scale: scale }) }).promise;
+            };
+            reader.readAsArrayBuffer(file);
+        } else {
+            const img = new Image();
+            img.onload = () => {
+                const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
+                ctx.drawImage(img, 0, 0, img.width * scale, img.height * scale);
+            };
+            img.src = URL.createObjectURL(file);
+        }
+    };
+
+    // --- GENERADOR G-CODE ---
+    function generateGCode() {
+        let g = ["G21", "G90", "G0 Z5 F500"]; 
+        const scale = 0.1; // 10px = 1mm
+
+        if (points.length > 5) { // Prioridad al dibujo manual
+            let down = false;
+            points.forEach(p => {
+                if (!p) { g.push("G0 Z5"); down = false; }
+                else {
+                    const x = (p.x * scale).toFixed(2);
+                    const y = ((canvas.height - p.y) * scale).toFixed(2);
+                    if (!down) { g.push(`G0 X${x} Y${y}`, "G1 Z0 F400"); down = true; }
+                    else { g.push(`G1 X${x} Y${y}`); }
+                }
+            });
+        } else { // Si no hay dibujo, escaneamos el canvas (para fotos/PDF)
+            const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+            for (let y = 0; y < canvas.height; y += 4) { // Escaneo cada 4px para no saturar
+                for (let x = 0; x < canvas.width; x += 4) {
+                    const i = (y * canvas.width + x) * 4;
+                    if (data[i] < 128) { // Si el pixel es oscuro
+                        const gx = (x * scale).toFixed(2);
+                        const gy = ((canvas.height - y) * scale).toFixed(2);
+                        g.push(`G0 X${gx} Y${gy}`, "G1 Z0", "G0 Z5");
+                    }
+                }
+            }
+        }
+        g.push("G0 X0 Y0");
+        gcodeBox.value = g.join("\n");
+    }
+
+    function clearAll() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        points = [];
+        gcodeBox.value = "";
+    }
+
+    // --- BLUETOOTH CORREGIDO ---
+    let bleChar;
+    let isSending = false;
+
+    async function connectBT() {
+        try {
+            statusDiv.innerText = "? Buscando...";
+            const dev = await navigator.bluetooth.requestDevice({
+                filters: [{ services: ['6e400001-b5a3-f393-e0a9-e50e24dcca9e'] }]
+            });
+            const srv = await (await dev.gatt.connect()).getPrimaryService('6e400001-b5a3-f393-e0a9-e50e24dcca9e');
+            bleChar = await srv.getCharacteristic('6e400002-b5a3-f393-e0a9-e50e24dcca9e');
+            
+            statusDiv.innerText = "?? Conectado";
+            statusDiv.style.color = "#10b981";
+        } catch (e) {
+            statusDiv.innerText = "?? Error: " + e.message;
+            console.error(e);
+        }
+    }
+
+    async function sendGCode() {
+        if (!bleChar) return alert("Conecta el Bluetooth primero.");
+        if (isSending) return;
+        
+        const lines = gcodeBox.value.split("\n").filter(l => l.trim() !== "");
+        if (lines.length === 0) return alert("Genera el G-Code primero.");
+
+        isSending = true;
+        const encoder = new TextEncoder();
+        
+        try {
+            for (let i = 0; i < lines.length; i++) {
+                let line = lines[i] + "\n";
+                statusDiv.innerText = `?? Enviando: ${i+1}/${lines.length}`;
+                
+                // Fragmentar en paquetes de 20 bytes (Límite BLE)
+                for (let j = 0; j < line.length; j += 20) {
+                    const chunk = line.substring(j, j + 20);
+                    await bleChar.writeValue(encoder.encode(chunk));
+                }
+
+                // Pausa de seguridad para que el Arduino procese la línea
+                await new Promise(r => setTimeout(r, 100)); 
+            }
+            alert("¡Transmisión finalizada!");
+        } catch (e) {
+            alert("Error de envío: " + e.message);
+        } finally {
+            isSending = false;
+            statusDiv.innerText = "?? Conectado";
+        }
+    }
+</script>
+</body>
+</html>
